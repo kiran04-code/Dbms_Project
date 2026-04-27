@@ -51,6 +51,17 @@ function derivePurpose({ title, details, purpose }) {
   return `Keep "${title}" visible so it gets completed with clear ownership.`;
 }
 
+function hasAutoDerivedPurpose(todo) {
+  return (
+    cleanText(todo.purpose) ===
+    derivePurpose({
+      title: cleanText(todo.title),
+      details: cleanText(todo.details),
+      purpose: "",
+    })
+  );
+}
+
 function normalizePayload(payload, mode = "create") {
   const title = cleanText(payload.title);
 
@@ -174,15 +185,21 @@ export async function updateTodoEntry(id, payload) {
 
   if (
     !("purpose" in payload) &&
-    (normalized.title || "details" in normalized) &&
-    !normalized.purpose
+    (normalized.title || "details" in normalized)
   ) {
-    normalized.purpose = derivePurpose({
-      title: normalized.title || existingTodo.title,
-      details:
-        "details" in normalized ? normalized.details : cleanText(existingTodo.details),
-      purpose: existingTodo.purpose,
-    });
+    const nextTitle = normalized.title || existingTodo.title;
+    const nextDetails =
+      "details" in normalized ? normalized.details : cleanText(existingTodo.details);
+
+    if (hasAutoDerivedPurpose(existingTodo)) {
+      normalized.purpose = derivePurpose({
+        title: nextTitle,
+        details: nextDetails,
+        purpose: "",
+      });
+    } else if (!normalized.purpose) {
+      normalized.purpose = existingTodo.purpose;
+    }
   }
 
   const todo = await store.update(id, normalized);

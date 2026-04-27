@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 const emptyForm = {
   title: "",
@@ -11,6 +11,8 @@ const emptyForm = {
 
 const quickPrompts = [
   'Create "Prepare product demo" with high priority',
+  "Create todos: first, css, javascript, html",
+  "I want to buy car",
   "Show all todos",
   'Mark "Prepare product demo" in progress',
   'Delete "Prepare product demo"',
@@ -60,7 +62,7 @@ function getInitialMessages() {
       id: "assistant-welcome",
       role: "assistant",
       content:
-        'Ask me to create, edit, delete, or summarize todos. I will keep the board updated and explain the purpose of each task.',
+        'Ask me to create, edit, delete, or summarize todos. I can also create a whole list at once, like "create todos: css, javascript, html".',
     },
   ];
 }
@@ -73,6 +75,68 @@ function mapTodoToForm(todo) {
     status: todo.status,
     priority: todo.priority,
     tags: todo.tags.join(", "),
+  };
+}
+
+function getInitialTheme() {
+  if (typeof window === "undefined") {
+    return "dark";
+  }
+
+  return window.localStorage.getItem("todo-theme") || "dark";
+}
+
+function getSpeechRecognitionConstructor() {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function getSpeechSupportState() {
+  if (typeof window === "undefined") {
+    return {
+      supported: false,
+      reason: "Speech input is only available in the browser.",
+    };
+  }
+
+  const SpeechRecognitionConstructor = getSpeechRecognitionConstructor();
+
+  if (SpeechRecognitionConstructor) {
+    return {
+      supported: true,
+      reason: "",
+    };
+  }
+
+  if (!window.isSecureContext) {
+    return {
+      supported: false,
+      reason: "Speech input needs localhost or HTTPS.",
+    };
+  }
+
+  const userAgent = window.navigator.userAgent.toLowerCase();
+
+  if (userAgent.includes("firefox")) {
+    return {
+      supported: false,
+      reason: "Speech input is not supported in Firefox. Please use Chrome or Edge.",
+    };
+  }
+
+  if (userAgent.includes("safari") && !userAgent.includes("chrome")) {
+    return {
+      supported: false,
+      reason: "Speech input is limited in Safari. Please use Chrome or Edge.",
+    };
+  }
+
+  return {
+    supported: false,
+    reason: "Speech input is not available in this browser. Please use Chrome or Edge.",
   };
 }
 
@@ -97,6 +161,10 @@ export default function App() {
   const [isAgentBusy, setIsAgentBusy] = useState(false);
   const [isEditorBusy, setIsEditorBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const [theme, setTheme] = useState(getInitialTheme);
+  const [isListening, setIsListening] = useState(false);
+  const [speechSupport, setSpeechSupport] = useState(getSpeechSupportState);
+  const recognitionRef = useRef(null);
 
   async function refreshBoard() {
     const data = await request("/api/todos");
@@ -119,15 +187,33 @@ export default function App() {
     loadBoard();
   }, []);
 
+  useEffect(() => {
+    window.localStorage.setItem("todo-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    setSpeechSupport(getSpeechSupportState());
+
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore stop errors during unmount.
+        }
+      }
+
+      recognitionRef.current = null;
+    };
+  }, []);
+
   const selectedTodo = useMemo(
     () => todos.find((todo) => todo.id === selectedTodoId) || null,
     [selectedTodoId, todos],
   );
 
-  async function handlePromptSubmit(event) {
-    event.preventDefault();
-
-    const safePrompt = prompt.trim();
+  async function submitAgentPrompt(rawPrompt) {
+    const safePrompt = rawPrompt.trim();
 
     if (!safePrompt) {
       return;
@@ -143,7 +229,7 @@ export default function App() {
         content: safePrompt,
       },
     ]);
-    setPrompt("");
+    setPrompt(safePrompt);
 
     try {
       const data = await request("/api/agent", {
@@ -164,6 +250,7 @@ export default function App() {
           intent: data.intent,
         },
       ]);
+      setPrompt("");
 
       if (data.focusTodo) {
         setSelectedTodoId(data.focusTodo.id);
@@ -174,6 +261,11 @@ export default function App() {
     } finally {
       setIsAgentBusy(false);
     }
+  }
+
+  async function handlePromptSubmit(event) {
+    event.preventDefault();
+    await submitAgentPrompt(prompt);
   }
 
   async function handleEditorSubmit(event) {
@@ -256,21 +348,118 @@ export default function App() {
     setEditor(emptyForm);
   }
 
+  function handleThemeToggle() {
+    setTheme((current) => (current === "dark" ? "light" : "dark"));
+  }
+
+  function ensureRecognition() {
+    if (recognitionRef.current) {
+      return recognitionRef.current;
+    }
+
+    const SpeechRecognitionConstructor = getSpeechRecognitionConstructor();
+
+    if (!SpeechRecognitionConstructor) {
+      return null;
+    }
+
+    const recognition = new SpeechRecognitionConstructor();
+    recognition.lang = "en-IN";
+    recognition.continuous = false;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .map((result) => result[0]?.transcript || "")
+        .join(" ")
+        .trim();
+
+      setIsListening(false);
+
+      if (!transcript) {
+        return;
+      }
+
+      void submitAgentPrompt(transcript);
+    };
+
+    recognition.onerror = (event) => {
+      setIsListening(false);
+
+      if (event.error === "no-speech" || event.error === "aborted") {
+        return;
+      }
+
+      if (event.error === "not-allowed") {
+        setErrorMessage("Microphone permission was blocked. Allow mic access in your browser and try again.");
+        return;
+      }
+
+      setErrorMessage("Microphone input failed. Please try again or type your todo.");
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+
+    recognitionRef.current = recognition;
+    return recognition;
+  }
+
+  function handleMicToggle() {
+    if (!speechSupport.supported) {
+      setErrorMessage(speechSupport.reason);
+      return;
+    }
+
+    const recognition = ensureRecognition();
+
+    if (!recognition) {
+      setErrorMessage("Speech input is not available in this browser.");
+      return;
+    }
+
+    if (isListening) {
+      recognition.stop();
+      setIsListening(false);
+      return;
+    }
+
+    setErrorMessage("");
+    setPrompt("");
+
+    try {
+      recognition.start();
+      setIsListening(true);
+    } catch {
+      setErrorMessage("Microphone is already in use. Please wait and try again.");
+    }
+  }
+
   const openTodos = todos.filter((todo) => todo.status !== "done");
 
   return (
-    <div className="app-shell">
-      <div className="ambient ambient-one" />
-      <div className="ambient ambient-two" />
-
+    <div className="app-shell" data-theme={theme}>
       <main className="layout">
-        <section className="hero panel">
+        <section className="topbar">
           <div>
             <p className="eyebrow">AI Todo Workspace</p>
-            <h1>Prompt-driven todo CRUD with a live agent and a polished board.</h1>
+            <h1 className="topbar-title">Professional task control, powered by prompts.</h1>
+          </div>
+
+          <button type="button" className="ghost-button theme-toggle" onClick={handleThemeToggle}>
+            {theme === "dark" ? "Switch to White" : "Switch to Black"}
+          </button>
+        </section>
+
+        <section className="hero panel">
+          <div className="hero-copy-block">
+            <p className="eyebrow">Overview</p>
+            <h2>Simple black-and-white workspace for planning, tracking, and updating work.</h2>
             <p className="hero-copy">
-              Create, edit, delete, and review todos from chat prompts or the editor.
-              Each task includes a purpose so the UI stays useful, not just full.
+              Use the agent for quick commands, or edit tasks manually with the form. The
+              interface is intentionally minimal so the board stays focused and professional.
             </p>
           </div>
 
@@ -278,6 +467,7 @@ export default function App() {
             <span className={`badge ${databaseState.connected ? "badge-live" : "badge-fallback"}`}>
               {databaseState.connected ? "MongoDB Connected" : "Memory Fallback Active"}
             </span>
+            <p className="hero-meta-label">Database</p>
             <p>{databaseState.uri}</p>
           </div>
         </section>
@@ -311,8 +501,8 @@ export default function App() {
           <div className="board-column">
             <div className="panel section-head">
               <div>
-                <p className="eyebrow">Mission Board</p>
-                <h2>Todos and their purpose</h2>
+                <p className="eyebrow">Task Board</p>
+                <h2>Active todos</h2>
               </div>
               <button type="button" className="ghost-button" onClick={handleCreateFresh}>
                 New Todo
@@ -324,10 +514,10 @@ export default function App() {
                 <div className="panel empty-state">Loading your workspace...</div>
               ) : todos.length === 0 ? (
                 <div className="panel empty-state">
-                  No todos yet. Use the agent prompt or the editor to create your first task.
+                  No todos yet. Use the agent or the editor to create your first task.
                 </div>
               ) : (
-                todos.map((todo) => (
+                todos.map((todo, index) => (
                   <article
                     key={todo.id}
                     className={`todo-card panel ${selectedTodoId === todo.id ? "todo-card-active" : ""}`}
@@ -338,7 +528,9 @@ export default function App() {
                       <span className={`pill pill-priority-${todo.priority}`}>{todo.priority}</span>
                     </div>
 
-                    <h3>{todo.title}</h3>
+                    <h3>
+                      {index + 1}. {todo.title}
+                    </h3>
                     <p className="purpose">{todo.purpose}</p>
                     <p className="details">{todo.details || "No extra details yet."}</p>
 
@@ -426,12 +618,33 @@ export default function App() {
                 <textarea
                   value={prompt}
                   onChange={(event) => setPrompt(event.target.value)}
-                  placeholder='Try: create "Finish React landing page" with high priority'
+                  placeholder='Try: give all todos, say "I want to buy car", or create todos: first, css, javascript, html'
                   rows={4}
                 />
-                <button type="submit" className="primary-button" disabled={isAgentBusy}>
-                  {isAgentBusy ? "Agent Working..." : "Send Prompt"}
-                </button>
+                <div className="chat-actions">
+                  <button type="submit" className="primary-button" disabled={isAgentBusy}>
+                    {isAgentBusy ? "Agent Working..." : "Send Prompt"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`ghost-button mic-button ${isListening ? "mic-button-active" : ""}`}
+                    onClick={handleMicToggle}
+                    disabled={isAgentBusy}
+                  >
+                    {isListening
+                      ? "Listening..."
+                      : speechSupport.supported
+                        ? "Use Microphone"
+                        : "Mic Help"}
+                  </button>
+                </div>
+                <small className="mic-status">
+                  {speechSupport.supported
+                    ? isListening
+                      ? "Speak now. Your words will be converted to text and sent automatically."
+                      : "You can speak naturally, for example: I want to buy car."
+                    : speechSupport.reason}
+                </small>
               </form>
             </section>
 
